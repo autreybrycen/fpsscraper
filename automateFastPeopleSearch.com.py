@@ -1,10 +1,12 @@
 import os
+import platform
 import time
 
 from openpyxl import load_workbook
 
-# from selenium import webdriver
-# from selenium.webdriver.chrome.options import Options
+from selenium import webdriver
+from selenium.common.exceptions import WebDriverException
+from selenium.webdriver.chrome.options import Options
 import undetected_chromedriver as uc
 
 import bs4
@@ -13,12 +15,11 @@ import bs4
 # VARIABLES
 ######################################################################################################################
 
-chromedriver_path = "chromedriver.exe"  # Path to ChromeDriver executable
-xlsx_path = "data.xlsx"  # Path to Excel file with names and addresses
-
 CURR_SCRIPT_PATH = os.path.realpath(os.path.dirname(__file__))
-# CURR_SCRIPT_PATH = os.path.dirname(sys.executable)
-profile_path = CURR_SCRIPT_PATH + "\\profile"  # Path to Chrome profile (you can put the full path to existing profile or keep it to create new profile and use it later)
+DEFAULT_CHROMEDRIVER_NAME = "chromedriver.exe" if os.name == "nt" else "chromedriver"
+chromedriver_path = os.environ.get("CHROMEDRIVER_PATH", os.path.join(CURR_SCRIPT_PATH, DEFAULT_CHROMEDRIVER_NAME))
+xlsx_path = os.environ.get("INPUT_XLSX_PATH", os.path.join(CURR_SCRIPT_PATH, "data.xlsx"))
+profile_path = os.environ.get("CHROME_PROFILE_PATH", os.path.join(CURR_SCRIPT_PATH, "profile"))
 
 FIRST_NAME_COL = 'A'  # (input)
 LAST_NAME_COL = 'B'  # (input)
@@ -29,16 +30,52 @@ PHONEs_COLs = ['L', 'M', 'N', 'O', 'P']  # columns to output phone numbers  # (o
 ######################################################################################################################
 
 
+def resolve_chrome_binary():
+    # Prefer explicit override, then common macOS install paths.
+    candidates = [
+        os.environ.get("CHROME_BINARY"),
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        os.path.expanduser("~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    ]
+    for candidate in candidates:
+        if candidate and os.path.exists(candidate):
+            return candidate
+    return None
+
+
 def open_chrome_with_profile():
     # Create a new Chrome session with the Chrome profile
 
-    # options = Options()
-    options = uc.ChromeOptions()
+    options = Options()
     options.add_argument("--user-data-dir=" + profile_path)
+    chrome_binary = resolve_chrome_binary()
+    if chrome_binary:
+        options.binary_location = chrome_binary
 
-    # Create a new instance of the Chrome driver with the specified options
-    # driver = webdriver.Chrome(executable_path=chromedriver_path, chrome_options=options)
-    driver = uc.Chrome(driver_executable_path=chromedriver_path, options=options)
+    # On macOS arm64, use Selenium by default (UC often downloads/uses incompatible binaries).
+    use_uc_env = os.environ.get("USE_UNDETECTED_CHROMEDRIVER")
+    if use_uc_env is None:
+        use_uc = not (platform.system() == "Darwin" and platform.machine() == "arm64")
+    else:
+        use_uc = use_uc_env.lower() in {"1", "true", "yes", "y"}
+
+    if use_uc:
+        try:
+            uc_kwargs = {"options": options}
+            if os.path.exists(chromedriver_path):
+                uc_kwargs["driver_executable_path"] = chromedriver_path
+            driver = uc.Chrome(**uc_kwargs)
+            return driver
+        except (TypeError, OSError, WebDriverException) as exc:
+            print(
+                "undetected_chromedriver failed ("
+                + str(exc)
+                + "). Falling back to Selenium WebDriver."
+            )
+    else:
+        print("Using Selenium WebDriver on macOS arm64. Set USE_UNDETECTED_CHROMEDRIVER=1 to force UC.")
+
+    driver = webdriver.Chrome(options=options)
     return driver
 
 
@@ -103,9 +140,9 @@ def main():
                 continue
 
             # search for this person
-            first_name = first_name.replace(" ", "-")
-            last_name = last_name.replace(" ", "-")
-            address = address.replace(" ", "-")
+            first_name = str(first_name).replace(" ", "-")
+            last_name = str(last_name).replace(" ", "-")
+            address = str(address).replace(" ", "-")
             driver.get("https://www.fastpeoplesearch.com/name/" + first_name + "-" + last_name + "_" + address)
 
             # try to get all phones for this person as a list of strings
