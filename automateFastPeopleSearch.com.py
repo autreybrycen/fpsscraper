@@ -1,41 +1,73 @@
 import os
 import platform
+import re
 import time
 
 from openpyxl import load_workbook
 
 from selenium import webdriver
-from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.chrome.options import Options
-import undetected_chromedriver as uc
+from selenium.webdriver.chrome.service import Service
+from selenium.common.exceptions import WebDriverException, TimeoutException
 
 import bs4
 
 
-# VARIABLES
+# CONFIGURATION
 ######################################################################################################################
 
 CURR_SCRIPT_PATH = os.path.realpath(os.path.dirname(__file__))
-DEFAULT_CHROMEDRIVER_NAME = "chromedriver.exe" if os.name == "nt" else "chromedriver"
-chromedriver_path = os.environ.get("CHROMEDRIVER_PATH", os.path.join(CURR_SCRIPT_PATH, DEFAULT_CHROMEDRIVER_NAME))
+
+# Input columns
+FIRST_NAME_COL = 'A'
+LAST_NAME_COL = 'B'
+CITY_COL = 'G'   # Property City  (used for URL, gives better search results than county)
+STATE_COL = 'H'  # Property State
+
+# Output columns
+PHONE_COLS = ['L', 'M', 'N', 'O', 'P']
+
+# Paths (can be overridden via environment variables)
 xlsx_path = os.environ.get("INPUT_XLSX_PATH", os.path.join(CURR_SCRIPT_PATH, "data.xlsx"))
 profile_path = os.environ.get("CHROME_PROFILE_PATH", os.path.join(CURR_SCRIPT_PATH, "profile"))
 
-FIRST_NAME_COL = 'A'  # (input)
-LAST_NAME_COL = 'B'  # (input)
-ADDRESS_COL = 'K'  # (input)
-PHONEs_COLs = ['L', 'M', 'N', 'O', 'P']  # columns to output phone numbers  # (output)
+# Delay between requests in seconds (avoid rate-limiting)
+REQUEST_DELAY = float(os.environ.get("REQUEST_DELAY", "2"))
 
+# Headless: auto (no DISPLAY on Linux → headless), or force via env var
+_headless_env = os.environ.get("HEADLESS")
+HEADLESS = (
+    _headless_env.lower() in {"1", "true", "yes", "y"}
+    if _headless_env is not None
+    else (platform.system() == "Linux" and not os.environ.get("DISPLAY"))
+)
 
 ######################################################################################################################
 
 
-def resolve_chrome_binary():
-    # Prefer explicit override, then common macOS install paths.
+def find_chromedriver():
+    """Return first usable chromedriver path, or None to let Selenium Manager decide."""
+    candidates = [
+        os.environ.get("CHROMEDRIVER_PATH"),
+        os.path.join(CURR_SCRIPT_PATH, "bin", "chromedriver"),
+        os.path.join(CURR_SCRIPT_PATH, "chromedriver"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def find_chrome_binary():
+    """Return first existing Chrome/Chromium binary path, or None for auto-detect."""
     candidates = [
         os.environ.get("CHROME_BINARY"),
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         os.path.expanduser("~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        "/opt/pw-browsers/chromium",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/chromium",
     ]
     for candidate in candidates:
         if candidate and os.path.exists(candidate):
@@ -43,126 +75,167 @@ def resolve_chrome_binary():
     return None
 
 
-def open_chrome_with_profile():
-    # Create a new Chrome session with the Chrome profile
-
+def open_driver():
     options = Options()
-    options.add_argument("--user-data-dir=" + profile_path)
-    chrome_binary = resolve_chrome_binary()
+
+    chrome_binary = find_chrome_binary()
     if chrome_binary:
         options.binary_location = chrome_binary
+        print(f"Using Chrome binary: {chrome_binary}")
 
-    # On macOS arm64, use Selenium by default (UC often downloads/uses incompatible binaries).
-    use_uc_env = os.environ.get("USE_UNDETECTED_CHROMEDRIVER")
-    if use_uc_env is None:
-        use_uc = not (platform.system() == "Darwin" and platform.machine() == "arm64")
+    if HEADLESS:
+        options.add_argument("--headless=new")
+        print("Running in headless mode")
+
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--window-size=1920,1080")
+    options.add_argument(
+        "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+    )
+
+    # Use a profile to preserve cookies/session (e.g. VPN extension state)
+    if os.path.isdir(profile_path):
+        options.add_argument("--user-data-dir=" + profile_path)
+
+    chromedriver = find_chromedriver()
+    if chromedriver:
+        print(f"Using chromedriver: {chromedriver}")
+        service = Service(executable_path=chromedriver)
     else:
-        use_uc = use_uc_env.lower() in {"1", "true", "yes", "y"}
+        print("Using Selenium Manager to locate chromedriver")
+        service = Service()
 
-    if use_uc:
-        try:
-            uc_kwargs = {"options": options}
-            if os.path.exists(chromedriver_path):
-                uc_kwargs["driver_executable_path"] = chromedriver_path
-            driver = uc.Chrome(**uc_kwargs)
-            return driver
-        except (TypeError, OSError, WebDriverException) as exc:
-            print(
-                "undetected_chromedriver failed ("
-                + str(exc)
-                + "). Falling back to Selenium WebDriver."
-            )
-    else:
-        print("Using Selenium WebDriver on macOS arm64. Set USE_UNDETECTED_CHROMEDRIVER=1 to force UC.")
-
-    driver = webdriver.Chrome(options=options)
+    driver = webdriver.Chrome(service=service, options=options)
+    driver.set_page_load_timeout(30)
     return driver
 
 
-def open_xlsx_file():
-    # Open Excel file and return the workbook and worksheet
-
+def open_xlsx():
     wb = load_workbook(filename=xlsx_path)
     ws = wb.active
     return wb, ws
 
 
-def write_phones_to_xlsx_file(wb, ws, phones, row):
-    # Write phones to Excel file
-
-    for i in range(len(phones)):
-        ws[PHONEs_COLs[i] + str(row)].value = phones[i]
-
+def write_phones(wb, ws, phones, row):
+    for i, phone in enumerate(phones[: len(PHONE_COLS)]):
+        ws[PHONE_COLS[i] + str(row)].value = phone
     wb.save(xlsx_path)
 
 
-def extract_phones_from_page(page_source):
-    # Extract phones from the page source and return them as a list of strings
-
+def extract_phones(page_source):
     phones = []
     try:
-        # find all phones
         soup = bs4.BeautifulSoup(page_source, "html.parser")
-        # find all a tags with title containing "Call"
-        a_tags = soup.find_all("a", title=lambda x: x and "Search people with phone number" in x)
-        for a_tag in a_tags:
-            phone = a_tag.text.strip()
-            phones.append(phone)
 
-        return phones
+        # Primary: anchor tags linking to phone search (fastpeoplesearch standard markup)
+        for a in soup.find_all("a", title=lambda x: x and "Search people with phone number" in x):
+            phone = a.get_text(strip=True)
+            if phone and phone not in phones:
+                phones.append(phone)
+
+        # Fallback: regex scan for (XXX) XXX-XXXX patterns
+        if not phones:
+            text = soup.get_text()
+            seen = set()
+            for match in re.finditer(r'\(\d{3}\) \d{3}-\d{4}', text):
+                p = match.group()
+                if p not in seen:
+                    seen.add(p)
+                    phones.append(p)
 
     except Exception as e:
-        print(str(e))
-        return phones
+        print(f"  Phone extraction error: {e}")
+    return phones
+
+
+def build_url(first_name, last_name, city, state):
+    def slug(s):
+        return str(s).strip().replace(" ", "-")
+
+    return (
+        "https://www.fastpeoplesearch.com/name/"
+        + slug(first_name) + "-" + slug(last_name)
+        + "_" + slug(city) + "-" + slug(state)
+    )
+
+
+def is_blocked(page_source):
+    indicators = ["Access Denied", "Blocked by", "CAPTCHA", "cf-error"]
+    return any(ind in page_source for ind in indicators)
 
 
 def main():
-    driver = open_chrome_with_profile()  # Open Chrome with profile
-    driver.get("https://www.fastpeoplesearch.com/")  # Navigate to FastPeopleSearch.com
-    # if access denied, wait for user to enable vpn (only for the first time)
-    if "Access Denied" in driver.page_source:
-        print("Access Denied")
-        time.sleep(60)  # Wait for the user to enable vpn extension
-        driver.get("https://www.fastpeoplesearch.com/")  # Navigate to FastPeopleSearch.com
-        if "Access Denied" in driver.page_source:
+    driver = open_driver()
+
+    # Verify site is reachable
+    driver.get("https://www.fastpeoplesearch.com/")
+    time.sleep(3)
+    if is_blocked(driver.page_source):
+        print("Access blocked — enable a US VPN extension then press Enter to retry...")
+        input()
+        driver.get("https://www.fastpeoplesearch.com/")
+        time.sleep(3)
+        if is_blocked(driver.page_source):
+            print("Still blocked. Exiting.")
+            driver.quit()
             return 1
 
-    wb, ws = open_xlsx_file()  # Open the Excel file
-    # for each row in the Excel file search for the person and write the phones to the Excel file
+    wb, ws = open_xlsx()
+    total_data_rows = ws.max_row - 1
+    found_count = 0
+
     for row in range(2, ws.max_row + 1):
-        # try searching for this person
         try:
             first_name = ws[FIRST_NAME_COL + str(row)].value
             last_name = ws[LAST_NAME_COL + str(row)].value
-            address = ws[ADDRESS_COL + str(row)].value
+            city = ws[CITY_COL + str(row)].value
+            state = ws[STATE_COL + str(row)].value
 
-            if (first_name is None and last_name is None) or address is None:
+            if not first_name and not last_name:
+                continue
+            if not city or not state:
+                print(f"[{row}] {first_name} {last_name} — skipped (no city/state in columns G/H)")
                 continue
 
-            # search for this person
-            first_name = str(first_name).replace(" ", "-")
-            last_name = str(last_name).replace(" ", "-")
-            address = str(address).replace(" ", "-")
-            driver.get("https://www.fastpeoplesearch.com/name/" + first_name + "-" + last_name + "_" + address)
+            # Skip rows that already have phone data
+            if ws[PHONE_COLS[0] + str(row)].value:
+                continue
 
-            # try to get all phones for this person as a list of strings
-            phones = extract_phones_from_page(driver.page_source)
+            url = build_url(first_name, last_name, city, state)
+            print(f"[{row}/{total_data_rows + 1}] {first_name} {last_name}, {city} {state}")
+
+            try:
+                driver.get(url)
+            except TimeoutException:
+                print("  Page load timed out — trying with partial content")
+
+            time.sleep(REQUEST_DELAY)
+
+            if is_blocked(driver.page_source):
+                print("  Blocked mid-run. Enable VPN and press Enter to continue...")
+                input()
+                driver.get(url)
+                time.sleep(REQUEST_DELAY)
+
+            phones = extract_phones(driver.page_source)
             if phones:
-                # write phones to Excel file
-                print("Found " + str(len(phones)) + " phones for " + first_name + " " + last_name)
-                write_phones_to_xlsx_file(wb, ws, phones, row)
+                print(f"  Found {len(phones)} phone(s): {', '.join(phones[:3])}")
+                write_phones(wb, ws, phones, row)
+                found_count += 1
             else:
-                print("No phones found for " + first_name + " " + last_name)
-
-            # wait 1 second before searching for the next person
-            time.sleep(1)
+                print("  No phones found")
 
         except Exception as e:
-            print(str(e))
+            print(f"[{row}] Error: {e}")
             continue
 
     wb.close()
-    driver.close()
+    driver.quit()
+    print(f"\nDone. {found_count} rows updated with phone numbers.")
+    return 0
 
 
 if __name__ == "__main__":
